@@ -1,79 +1,139 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Screenshot scenes behind ?shot=race|start|drift|finish. Each scene
+// builds a real race and plays the real rules forward with an autopilot
+// at the player's wheel, so the frame is what a short race really looks
+// like and the same seed always gives the same frame.
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+import { CAR_TYPES, carSpeed } from './car.js';
+import { createRace, stepRace } from './race.js';
+import { driveAI, makeDriver } from './ai.js';
+import { TRACKS, pointAt } from './tracks.js';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+const STEP = 1 / 60;
+const pilot = makeDriver(3, 0.92);
+
+function autopilotInput(race) {
+  return driveAI(race.player, pilot, {
+    track: race.track,
+    playerProgress: race.player.progress,
+    others: race.cars,
+    time: race.time,
+  });
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
+function skipCountdown(race) {
+  race.phase = 'racing';
+  race.lights = 4;
+  race.time = 0;
+  for (const car of race.cars) car.lapStart = 0;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+/** Build the named scene; returns { screen, race } for the renderer. */
+export function stageShot(name, seed = 7) {
+  const race = createRace(TRACKS[0], CAR_TYPES[0], CAR_TYPES, seed);
+
+  if (name === 'start') {
+    // Two reds lit on the grid, gantry overhead.
+    for (let i = 0; i < Math.round(1.7 / STEP); i += 1) {
+      stepRace(race, { throttle: 0, brake: 0, steer: 0, handbrake: false }, STEP);
+    }
+    return { screen: 'race', race };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  if (name === 'drift') {
+    skipCountdown(race);
+    // Park the player just before the tightest corner, already rolling,
+    // then hold full lock and the handbrake through it so the frame
+    // catches the slide, smoke and all.
+    let hairpin = 0;
+    for (let i = 0; i < race.track.count; i += 1) {
+      if (race.track.samples[i].curv > race.track.samples[hairpin].curv) hairpin = i;
+    }
+    const count = race.track.count;
+    const place = (car, progress, lateral, speed) => {
+      const p = pointAt(race.track, progress, lateral);
+      car.x = p.x;
+      car.y = p.y;
+      car.angle = p.angle;
+      car.vx = Math.cos(p.angle) * speed;
+      car.vy = Math.sin(p.angle) * speed;
+      car.progress = progress;
+      car.index = ((Math.round(progress) % count) + count) % count;
+      car.lap = 2;
+      car.lapStart = 12.4;
+    };
+    place(race.player, hairpin - 16, 6, 260);
+    race.cars.forEach((other, i) => {
+      if (other.isPlayer) return;
+      place(other, hairpin - 44 + i * 10, (i % 2 === 0 ? -1 : 1) * 15, 215);
+    });
+    race.time = 41.2;
+    // Which way does the hairpin turn?
+    let turn = race.track.samples[(hairpin + 8) % count].angle - race.track.samples[hairpin].angle;
+    while (turn > Math.PI) turn -= Math.PI * 2;
+    while (turn < -Math.PI) turn += Math.PI * 2;
+    const steerSign = turn > 0 ? 1 : -1;
+    for (let i = 0; i < Math.round(0.6 / STEP); i += 1) {
+      stepRace(race, { throttle: 0.7, brake: 0, steer: steerSign * 0.7, handbrake: true }, STEP);
+    }
+    return { screen: 'race', race };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  if (name === 'finish') {
+    skipCountdown(race);
+    let guard = 0;
+    while (race.phase !== 'finished' && guard < 60 * 240) {
+      stepRace(race, autopilotInput(race), STEP);
+      guard += 1;
+    }
+    return { screen: 'results', race };
+  }
+
+  // Default 'race': the field at full speed on the start straight,
+  // lap 2 of 3, player mid-pack with rivals ahead and alongside.
+  skipCountdown(race);
+  const count = race.track.count;
+  race.time = 66.4;
+  const place = (car, progress, lateral, speed) => {
+    const p = pointAt(race.track, progress, lateral);
+    car.x = p.x;
+    car.y = p.y;
+    car.angle = p.angle;
+    car.vx = Math.cos(p.angle) * speed;
+    car.vy = Math.sin(p.angle) * speed;
+    car.progress = progress;
+    car.index = ((Math.round(progress) % count) + count) % count;
+    car.lap = 2;
+    car.lapStart = race.time - 13.8;
+    car.lastLap = 52.0;
+    car.bestLap = 51.2;
+  };
+  place(race.player, count + 58, -8, 308);
+  const aiSpots = [
+    [count + 86, 10, 318],
+    [count + 74, -14, 312],
+    [count + 60, 16, 305],
+    [count + 44, -4, 300],
+    [count + 30, 12, 296],
+  ];
+  race.cars.forEach((other, i) => {
+    if (other.isPlayer) return;
+    const [prog, lat, spd] = aiSpots[i - 1];
+    place(other, prog, lat, spd);
+  });
+  for (let i = 0; i < Math.round(0.7 / STEP); i += 1) {
+    stepRace(race, autopilotInput(race), STEP);
+  }
+  return { screen: 'race', race };
+}
+
+export function shotState(race) {
+  const p = race.player;
+  return {
+    phase: race.phase,
+    speed: Math.round(carSpeed(p)),
+    lap: p.lap,
+    progress: Math.round(p.progress),
+    x: Math.round(p.x),
+    y: Math.round(p.y),
+  };
 }
